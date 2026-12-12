@@ -83,7 +83,25 @@ enum ChatTextNormalizer {
     static func isUnreadCountLike(_ value: String) -> Bool {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        return trimmed.allSatisfy { $0.isNumber || $0 == "+" || $0 == "," }
+        // KakaoTalk's unread badge uses ASCII digits only (e.g. "1", "300+",
+        // "1,000+"). Swift's Character.isNumber also matches keycap emoji
+        // ("2️⃣"), circled numerals ("①"), Roman numerals ("Ⅱ"), and CJK
+        // numeral characters ("一", "二"), and bare "+" / "," have no digits
+        // at all — rejecting those dropped real chat titles as "(Unknown Chat)".
+        let core = trimmed.hasSuffix("+") ? trimmed.dropLast() : trimmed[...]
+        guard !core.isEmpty else { return false }
+        let isAsciiDigit: (UnicodeScalar) -> Bool = { $0.value >= 0x30 && $0.value <= 0x39 }
+        if !core.contains(",") {
+            return core.unicodeScalars.allSatisfy(isAsciiDigit)
+        }
+        let groups = core.split(separator: ",", omittingEmptySubsequences: false)
+        guard groups.count >= 2,
+              let first = groups.first, (1...3).contains(first.count),
+              first.unicodeScalars.allSatisfy(isAsciiDigit)
+        else { return false }
+        return groups.dropFirst().allSatisfy { group in
+            group.count == 3 && group.unicodeScalars.allSatisfy(isAsciiDigit)
+        }
     }
 }
 
@@ -680,20 +698,20 @@ struct ChatListScanner {
             queue.append(contentsOf: children)
         }
 
-        // A successful title hit deliberately leaves a frontier. Only a
-        // title-less result needs exhaustive evidence; quota/cut is unknown.
-        if titleOnly {
-            let hasTitle = textNodes.contains { node in
-                node.role == kAXStaticTextRole && titleCandidate(
-                    title: node.title, value: node.value, role: node.role, identifier: node.identifier
-                ) != nil
-            }
-            if !hasTitle, (index < queue.count || visited > maxNodes) { titleObservation.issues |= 32 }
-        }
-        return RowContent(
+        var content = RowContent(
             rowRole: rowRole, rowValue: rowValue, rowTitle: rowTitle, rowIdentifier: rowIdentifier,
             textNodes: textNodes, sawClockText: sawClockText, nodesVisited: visited, titleObservation: titleObservation
         )
+        // A successful title hit deliberately leaves a frontier. Only a
+        // title-less result needs exhaustive evidence; quota/cut is unknown.
+        if titleOnly, extractTitleCandidate(from: content) == nil, (index < queue.count || visited > maxNodes) {
+            titleObservation.issues |= 32
+            content = RowContent(
+                rowRole: rowRole, rowValue: rowValue, rowTitle: rowTitle, rowIdentifier: rowIdentifier,
+                textNodes: textNodes, sawClockText: sawClockText, nodesVisited: visited, titleObservation: titleObservation
+            )
+        }
+        return content
     }
 
     // MARK: - Classification (no AX round-trips past this point)
@@ -712,6 +730,26 @@ struct ChatListScanner {
         for node in content.textNodes where node.role == kAXStaticTextRole {
             if let title = titleCandidate(title: node.title, value: node.value, role: node.role, identifier: node.identifier) {
                 return title
+            }
+        }
+        // Pass 2: pure ASCII-digit chat names (e.g. "2", "0216", "1004") match
+        // isUnreadCountLike in pass 1 so an unlabeled badge can never steal a
+        // normal room's title. When a real chat row (carrying a timestamp cell)
+        // has no non-numeric title at all, accept a non-"Count Label" numeric
+        // static text (or row title) instead of falling back to "(Unknown Chat)".
+        guard content.sawClockText else { return nil }
+        if content.rowIdentifier != "Count Label",
+           let title = normalizedText(content.rowTitle),
+           !ChatTextNormalizer.isTimeLikeValue(title)
+        {
+            return title
+        }
+        for node in content.textNodes where node.role == kAXStaticTextRole && node.identifier != "Count Label" {
+            if let title = normalizedText(node.title), !ChatTextNormalizer.isTimeLikeValue(title) {
+                return title
+            }
+            if let value = normalizedText(node.value), !ChatTextNormalizer.isTimeLikeValue(value) {
+                return value
             }
         }
         return nil
@@ -744,15 +782,49 @@ struct ChatListScanner {
     }
 
     /// The unread badge is a bare AXStaticText holding only the count (e.g.
-    /// "1", "300+"); title and timestamp texts never match isUnreadCountLike.
+    /// "1", "300+"); prefer the explicit "Count Label" identifier so a numeric
+    /// chat title (e.g. "0216", "2") is never mistaken for an unread badge.
     private func extractUnread(from content: RowContent) -> Int? {
-        for node in content.textNodes where node.role == kAXStaticTextRole {
+        func parseCount(_ node: RowTextNode) -> Int? {
             guard let value = normalizedText(node.value) ?? normalizedText(node.title),
                   ChatTextNormalizer.isUnreadCountLike(value)
-            else { continue }
-            let digits = value.filter(\.isNumber)
-            guard let count = Int(digits), count > 0 else { continue }
+            else { return nil }
+            let digits = String(value.unicodeScalars.filter { $0.value >= 0x30 && $0.value <= 0x39 })
+            guard let count = Int(digits), count > 0 else { return nil }
             return count
+        }
+
+        // 1. Live macOS KakaoTalk tags the unread badge as "Count Label".
+        for node in content.textNodes where node.role == kAXStaticTextRole && node.identifier == "Count Label" {
+            if let count = parseCount(node) { return count }
+        }
+
+        // 2. Unlabeled-badge fallback: if pass 2 promoted a numeric static text
+        //    to be this row's title, skip that slot so a read numeric-title room
+        //    does not report its own name as an unread count.
+        let hasPrimaryTitle = titleCandidate(
+            title: content.rowTitle, value: content.rowValue,
+            role: content.rowRole, identifier: content.rowIdentifier
+        ) != nil || content.textNodes.contains { node in
+            node.role == kAXStaticTextRole && titleCandidate(
+                title: node.title, value: node.value, role: node.role, identifier: node.identifier
+            ) != nil
+        }
+        let rowTitleIsFallback = content.rowIdentifier != "Count Label"
+            && (normalizedText(content.rowTitle).map { !ChatTextNormalizer.isTimeLikeValue($0) } ?? false)
+        var skippedNumericTitle = false
+        for node in content.textNodes where node.role == kAXStaticTextRole {
+            if !hasPrimaryTitle, content.sawClockText, !rowTitleIsFallback, !skippedNumericTitle,
+               node.identifier != "Count Label"
+            {
+                let hasFallbackText = (normalizedText(node.title).map { !ChatTextNormalizer.isTimeLikeValue($0) } ?? false)
+                    || (normalizedText(node.value).map { !ChatTextNormalizer.isTimeLikeValue($0) } ?? false)
+                if hasFallbackText {
+                    skippedNumericTitle = true
+                    continue
+                }
+            }
+            if let count = parseCount(node) { return count }
         }
         return nil
     }
