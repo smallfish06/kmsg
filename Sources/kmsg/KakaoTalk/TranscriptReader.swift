@@ -728,7 +728,7 @@ struct KakaoTalkTranscriptReader {
         for row in rowsToAnalyze.reversed() {
             let analysis = analyzeRow(row, transcriptRoot: transcriptRoot, referenceDate: referenceDate, frameCache: frameCache)
             reversedAnalyses.append(analysis)
-            let yieldsMessage = (analysis.bodyCandidate != nil || !analysis.imageFrames.isEmpty)
+            let yieldsMessage = (analysis.bodyCandidate != nil || !analysis.imageFrames.isEmpty || analysis.hasSynthesizableAttachment)
                 && (includeSystemMessages || !analysis.isSystemLikeRow)
             if yieldsMessage {
                 yields += 1
@@ -812,9 +812,13 @@ struct KakaoTalkTranscriptReader {
                 leftAnchorTimeRaw = analysis.timeRaw
             }
 
-            let bodyCandidate = analysis.bodyCandidate ?? analysis.imageFrames.first.map {
-                MessageBodyCandidate(body: "[사진]", frame: $0)
-            }
+            let bodyCandidate = analysis.bodyCandidate
+                ?? analysis.imageFrames.first.map {
+                    MessageBodyCandidate(body: "[사진]", frame: $0)
+                }
+                ?? (analysis.hasSynthesizableAttachment
+                    ? MessageBodyCandidate(body: "[파일]", frame: analysis.attachmentFrame)
+                    : nil)
             guard let bodyCandidate else {
                 lastRowEvidence?.recordLastRowDisposition(.noBody)
                 if skippedLogs < 10 {
@@ -1021,6 +1025,7 @@ struct KakaoTalkTranscriptReader {
         var metadataTokensBuffer: [String] = []
         var authorTokensBuffer: [String] = []
         var buttonTitlesBuffer: [String] = []
+        var attachmentElements: [UIElement] = []
         var imageCandidates: [(element: UIElement, frame: CGRect, siblingBody: MessageBodyCandidate?)] = []
         var rowHelpDate: String?
         var linkElementCount = 0
@@ -1122,6 +1127,9 @@ struct KakaoTalkTranscriptReader {
                 guard !normalized.isEmpty else { continue }
                 let tokens = metadataTokens(from: normalized)
                 metadataTokensBuffer.append(contentsOf: tokens)
+                if tokens.contains(where: isStrongAttachmentMetadataToken) {
+                    attachmentElements.append(staticText)
+                }
                 if isSenderLabel(staticText, in: container, contentFrames: contentFrames,
                                  hasRichContent: hasRichContent, frameCache: frameCache) {
                     authorTokensBuffer.append(contentsOf: tokens)
@@ -1135,6 +1143,9 @@ struct KakaoTalkTranscriptReader {
                 let title = normalizeBodyText(button.title)
                 guard !title.isEmpty else { continue }
                 buttonTitlesBuffer.append(title)
+                if isLikelyAttachmentButtonTitle(title) {
+                    attachmentElements.append(button)
+                }
                 urlTokenCount += countURLTokens(in: title)
             }
 
@@ -1214,19 +1225,34 @@ struct KakaoTalkTranscriptReader {
             rowFrame: cachedRowFrame,
             transcriptRoot: transcriptRoot
         )
+        let hasStrongAttachment = uniqueMetadataTokens.contains(where: isStrongAttachmentMetadataToken)
+            || attachmentActionCount > 0
+        let hasSynthesizableAttachment = bestBody == nil && messageImageFrames.isEmpty && hasStrongAttachment
+        let attachmentFrame: CGRect? = hasSynthesizableAttachment
+            ? attachmentElements.lazy.compactMap { frameCache.frame(of: $0) }.first
+            : nil
+        let imageBundleFrame: CGRect? = messageImageFrames.reduce(nil) { partial, frame in
+            guard let partial else { return frame }
+            return partial.union(frame)
+        }
         let hasUnmeasuredLink = linkElementCount > 0 && bestBody?.frame == nil && messageImageFrames.isEmpty
+        let hasUnmeasuredAttachment = hasSynthesizableAttachment && attachmentFrame == nil
         let sideEvidence = inferMessageSide(
-            bodyFrame: bestBody?.frame ?? messageImageFrames.first,
+            bodyFrame: bestBody?.frame ?? imageBundleFrame ?? attachmentFrame,
+            hasTextBody: bestBody?.frame != nil,
             imageFrames: messageImageFrames,
             rowFrame: cachedRowFrame,
             transcriptRoot: transcriptRoot
         )
-        let side: MessageSide = hasUnmeasuredLink ? .unknown : sideEvidence.side
-        let sideFailure = hasUnmeasuredLink ? "unmeasured-link" : sideEvidence.failure
+        let side: MessageSide = hasUnmeasuredLink ? .unknown : hasUnmeasuredAttachment ? .unknown : sideEvidence.side
+        let sideFailure = hasUnmeasuredLink
+            ? "unmeasured-link"
+            : hasUnmeasuredAttachment ? "unmeasured-attachment" : sideEvidence.failure
         let systemLikeRow = isLikelySystemRow(
             metadataTokens: uniqueMetadataTokens,
             buttonTitles: uniqueButtonTitles,
             bodyCandidate: bestBody,
+            hasMessageImages: !messageImageFrames.isEmpty,
             referenceDate: referenceDate
         )
         return RowAnalysis(
@@ -1249,7 +1275,9 @@ struct KakaoTalkTranscriptReader {
                     ambiguous: Set(bodyCandidates.compactMap(\.nativeBody)).count != 1
                         || bodyCandidates.contains { $0.nativeBody == nil }
                 )
-            }
+            },
+            attachmentFrame: attachmentFrame,
+            hasSynthesizableAttachment: hasSynthesizableAttachment
         )
     }
 
@@ -1479,7 +1507,7 @@ struct KakaoTalkTranscriptReader {
         "unread"
     ]
 
-    private func isLikelyAttachmentMetadataToken(_ token: String) -> Bool {
+    private func isStrongAttachmentMetadataToken(_ token: String) -> Bool {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
 
@@ -1490,17 +1518,23 @@ struct KakaoTalkTranscriptReader {
         if lowered.contains("만료") || lowered.contains("용량") {
             return true
         }
-        if trimmed == "·" {
-            return true
-        }
         if lowered.range(
-            of: #"\.(pdf|png|jpe?g|gif|webp|zip|hwp|docx?|pptx?|xlsx?)$"#,
+            of: #"\.(pdf|png|jpe?g|gif|webp|heic|bmp|zip|hwp|docx?|pptx?|xlsx?)$"#,
             options: .regularExpression
         ) != nil {
             return true
         }
 
         return false
+    }
+
+    private func isLikelyAttachmentMetadataToken(_ token: String) -> Bool {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed == "·" {
+            return true
+        }
+        return isStrongAttachmentMetadataToken(trimmed)
     }
 
     private func isLikelyAttachmentButtonTitle(_ title: String) -> Bool {
@@ -1597,17 +1631,26 @@ struct KakaoTalkTranscriptReader {
         metadataTokens: [String],
         buttonTitles: [String],
         bodyCandidate: MessageBodyCandidate?,
+        hasMessageImages: Bool,
         referenceDate: Date
     ) -> Bool {
         if let body = bodyCandidate?.body, parseSystemDate(from: body, relativeTo: referenceDate) != nil {
             return true
         }
-        let hasAttachmentMetadata = metadataTokens.contains(where: isLikelyAttachmentMetadataToken)
-        let hasAttachmentActions = buttonTitles.contains(where: isLikelyAttachmentButtonTitle)
-        if hasAttachmentMetadata && hasAttachmentActions {
-            return true
+        // Photo/bundle rows with save buttons or file metadata are real messages,
+        // never system dividers.
+        if hasMessageImages {
+            return false
         }
-        if bodyCandidate == nil && (hasAttachmentMetadata || hasAttachmentActions) {
+        // Real file attachments (filename/expiry/size metadata or save actions)
+        // are user/peer messages and must not be dropped as system rows.
+        let hasStrongAttachment = metadataTokens.contains(where: isStrongAttachmentMetadataToken)
+            || buttonTitles.contains(where: isLikelyAttachmentButtonTitle)
+        if hasStrongAttachment {
+            return false
+        }
+        let hasAttachmentMetadata = metadataTokens.contains(where: isLikelyAttachmentMetadataToken)
+        if bodyCandidate == nil && hasAttachmentMetadata {
             return true
         }
         return false
@@ -1615,11 +1658,16 @@ struct KakaoTalkTranscriptReader {
 
     private func inferMessageSide(
         bodyFrame: CGRect?,
+        hasTextBody: Bool = true,
         imageFrames: [CGRect],
         rowFrame: CGRect?,
         transcriptRoot: UIElement
     ) -> (side: MessageSide, failure: String?) {
-        if let bodyF = bodyFrame {
+        // Only compare image positions against bodyFrame when bodyFrame is a
+        // text bubble. On a multi-photo bundle (bestBody == nil), sibling tiles
+        // sit side by side inside the same bubble; comparing tile 2 against
+        // tile 1 falsely classified peer photo bundles as outgoing (.right).
+        if hasTextBody, let bodyF = bodyFrame {
             for imageFrame in imageFrames {
                 if imageFrame.midX + 10 < bodyF.minX {
                     return (.left, nil)
@@ -2062,13 +2110,15 @@ private struct RowAnalysis {
     var sideFailure: String? = nil
     var rightAligned = false
     var nativeSource: TranscriptNativeObservation.Source? = nil
+    var attachmentFrame: CGRect? = nil
+    var hasSynthesizableAttachment = false
 
     var imageCount: Int {
         imageFrames.count
     }
 
     var referenceFrame: CGRect? {
-        bodyCandidate?.frame ?? imageFrames.first ?? rowFrame
+        bodyCandidate?.frame ?? imageFrames.first ?? attachmentFrame ?? rowFrame
     }
 }
 
